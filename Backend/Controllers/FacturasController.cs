@@ -1,0 +1,366 @@
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using TfgHosteleria.Api.Data;
+using TfgHosteleria.Api.Dtos;
+using TfgHosteleria.Api.Models;
+
+namespace TfgHosteleria.Api.Controllers
+{
+    [ApiController]
+    [Route("api/[controller]")]
+    [Authorize]
+    public class FacturasController : ControllerBase
+    {
+        private readonly AppDbContext _contexto;
+
+        public FacturasController(AppDbContext contexto)
+        {
+            _contexto = contexto;
+        }
+
+        private int? ObtenerNegocioId()
+        {
+            var valor = User.FindFirst("negocioId")?.Value;
+            return int.TryParse(valor, out var id) ? id : null;
+        }
+
+        [HttpGet]
+        public async Task<ActionResult> ObtenerFacturas()
+        {
+            var negocioId = ObtenerNegocioId();
+            var facturas = await _contexto.Facturas
+                .Include(f => f.Proveedor)
+                .Include(f => f.Lineas)
+                .Where(f => f.NegocioId == negocioId)
+                .OrderByDescending(f => f.Fecha)
+                .Select(f => new
+                {
+                    f.Id,
+                    f.Numero,
+                    f.ProveedorId,
+                    NombreProveedor = f.Proveedor != null ? f.Proveedor.Nombre : null,
+                    f.Fecha,
+                    f.FechaVencimiento,
+                    f.BaseImponible,
+                    f.PorcentajeIva,
+                    f.CuotaIva,
+                    f.Total,
+                    f.Concepto,
+                    f.Estado,
+                    f.DocumentoUrl,
+                    f.FechaCreacion,
+                    NumeroLineas = f.Lineas.Count
+                })
+                .ToListAsync();
+
+            return Ok(facturas);
+        }
+
+        [HttpGet("{id}")]
+        public async Task<ActionResult> ObtenerFacturaPorId(int id)
+        {
+            var negocioId = ObtenerNegocioId();
+            var factura = await _contexto.Facturas
+                .Include(f => f.Proveedor)
+                .Include(f => f.Lineas)
+                    .ThenInclude(l => l.Articulo)
+                .Where(f => f.Id == id && f.NegocioId == negocioId)
+                .Select(f => new
+                {
+                    f.Id,
+                    f.Numero,
+                    f.ProveedorId,
+                    NombreProveedor = f.Proveedor != null ? f.Proveedor.Nombre : null,
+                    f.Fecha,
+                    f.FechaVencimiento,
+                    f.BaseImponible,
+                    f.PorcentajeIva,
+                    f.CuotaIva,
+                    f.Total,
+                    f.Concepto,
+                    f.Estado,
+                    f.DocumentoUrl,
+                    Lineas = f.Lineas.Select(l => new
+                    {
+                        l.Id,
+                        l.ArticuloId,
+                        NombreArticulo = l.Articulo != null ? l.Articulo.Nombre : null,
+                        l.Descripcion,
+                        l.Cantidad,
+                        l.PrecioUnitario,
+                        l.Subtotal
+                    })
+                })
+                .FirstOrDefaultAsync();
+
+            if (factura == null)
+                return NotFound(new { mensaje = "Factura no encontrada." });
+
+            return Ok(factura);
+        }
+
+        [HttpPost]
+        [Authorize(Roles = $"{Roles.Propietario},{Roles.Encargado}")]
+        public async Task<ActionResult> CrearFactura(CrearFacturaDto dto)
+        {
+            var negocioId = ObtenerNegocioId();
+
+            var numeroExiste = await _contexto.Facturas.AnyAsync(f => f.Numero == dto.Numero && f.NegocioId == negocioId);
+            if (numeroExiste)
+                return BadRequest(new { mensaje = "Ya existe una factura con ese número." });
+
+            if (dto.ProveedorId.HasValue)
+            {
+                var proveedorExiste = await _contexto.Proveedores.AnyAsync(p => p.Id == dto.ProveedorId && p.NegocioId == negocioId);
+                if (!proveedorExiste)
+                    return NotFound(new { mensaje = "El proveedor no existe." });
+            }
+
+            var cuotaIva = Math.Round(dto.BaseImponible * dto.PorcentajeIva / 100, 2);
+            var total = dto.BaseImponible + cuotaIva;
+
+            var factura = new Factura
+            {
+                Numero = dto.Numero,
+                ProveedorId = dto.ProveedorId,
+                Fecha = dto.Fecha,
+                FechaVencimiento = dto.FechaVencimiento,
+                BaseImponible = dto.BaseImponible,
+                PorcentajeIva = dto.PorcentajeIva,
+                CuotaIva = cuotaIva,
+                Total = total,
+                Concepto = dto.Concepto,
+                Estado = dto.Estado,
+                FechaCreacion = DateTime.UtcNow,
+                NegocioId = negocioId
+            };
+
+            foreach (var lineaDto in dto.Lineas)
+            {
+                if (lineaDto.ArticuloId.HasValue)
+                {
+                    var articuloExiste = await _contexto.Articulos.AnyAsync(a => a.Id == lineaDto.ArticuloId && a.NegocioId == negocioId);
+                    if (!articuloExiste)
+                        return NotFound(new { mensaje = $"El artículo con id {lineaDto.ArticuloId} no existe." });
+                }
+
+                factura.Lineas.Add(new LineaFactura
+                {
+                    ArticuloId = lineaDto.ArticuloId,
+                    Descripcion = lineaDto.Descripcion,
+                    Cantidad = lineaDto.Cantidad,
+                    PrecioUnitario = lineaDto.PrecioUnitario,
+                    Subtotal = Math.Round(lineaDto.Cantidad * lineaDto.PrecioUnitario, 2),
+                    NegocioId = negocioId
+                });
+            }
+
+            _contexto.Facturas.Add(factura);
+            await _contexto.SaveChangesAsync();
+
+            return CreatedAtAction(nameof(ObtenerFacturaPorId), new { id = factura.Id }, new
+            {
+                mensaje = "Factura creada correctamente.",
+                factura.Id,
+                factura.Numero,
+                factura.BaseImponible,
+                factura.CuotaIva,
+                factura.Total
+            });
+        }
+
+        [HttpPut("{id}")]
+        [Authorize(Roles = $"{Roles.Propietario},{Roles.Encargado}")]
+        public async Task<ActionResult> ActualizarFactura(int id, ActualizarFacturaDto dto)
+        {
+            var negocioId = ObtenerNegocioId();
+            var factura = await _contexto.Facturas
+                .FirstOrDefaultAsync(f => f.Id == id && f.NegocioId == negocioId);
+
+            if (factura == null)
+                return NotFound(new { mensaje = "Factura no encontrada." });
+
+            var numeroExiste = await _contexto.Facturas
+                .AnyAsync(f => f.Numero == dto.Numero && f.Id != id && f.NegocioId == negocioId);
+            if (numeroExiste)
+                return BadRequest(new { mensaje = "Ya existe otra factura con ese número." });
+
+            if (dto.ProveedorId.HasValue)
+            {
+                var proveedorExiste = await _contexto.Proveedores.AnyAsync(p => p.Id == dto.ProveedorId && p.NegocioId == negocioId);
+                if (!proveedorExiste)
+                    return NotFound(new { mensaje = "El proveedor no existe." });
+            }
+
+            var cuotaIva = Math.Round(dto.BaseImponible * dto.PorcentajeIva / 100, 2);
+
+            factura.Numero = dto.Numero;
+            factura.ProveedorId = dto.ProveedorId;
+            factura.Fecha = dto.Fecha;
+            factura.FechaVencimiento = dto.FechaVencimiento;
+            factura.BaseImponible = dto.BaseImponible;
+            factura.PorcentajeIva = dto.PorcentajeIva;
+            factura.CuotaIva = cuotaIva;
+            factura.Total = dto.BaseImponible + cuotaIva;
+            factura.Concepto = dto.Concepto;
+            factura.Estado = dto.Estado;
+
+            await _contexto.SaveChangesAsync();
+
+            return Ok(new { mensaje = "Factura actualizada correctamente." });
+        }
+
+        [HttpDelete("{id}")]
+        [Authorize(Roles = Roles.Propietario)]
+        public async Task<ActionResult> EliminarFactura(int id)
+        {
+            var negocioId = ObtenerNegocioId();
+            var factura = await _contexto.Facturas
+                .FirstOrDefaultAsync(f => f.Id == id && f.NegocioId == negocioId);
+
+            if (factura == null)
+                return NotFound(new { mensaje = "Factura no encontrada." });
+
+            _contexto.Facturas.Remove(factura);
+            await _contexto.SaveChangesAsync();
+
+            return Ok(new { mensaje = "Factura eliminada correctamente." });
+        }
+
+        [HttpGet("proximas-vencer")]
+        public async Task<ActionResult> ObtenerProximasVencer([FromQuery] int dias = 7)
+        {
+            var negocioId = ObtenerNegocioId();
+            var limite = DateTime.UtcNow.AddDays(dias);
+
+            var facturas = await _contexto.Facturas
+                .Include(f => f.Proveedor)
+                .Where(f => f.NegocioId == negocioId
+                         && f.Estado == EstadosFactura.Pendiente
+                         && f.FechaVencimiento.HasValue
+                         && f.FechaVencimiento <= limite
+                         && f.FechaVencimiento >= DateTime.UtcNow)
+                .OrderBy(f => f.FechaVencimiento)
+                .Select(f => new
+                {
+                    f.Id,
+                    f.Numero,
+                    NombreProveedor = f.Proveedor != null ? f.Proveedor.Nombre : null,
+                    f.FechaVencimiento,
+                    f.Total,
+                    f.Estado,
+                    DiasRestantes = (int)(f.FechaVencimiento!.Value - DateTime.UtcNow).TotalDays
+                })
+                .ToListAsync();
+
+            return Ok(facturas);
+        }
+
+        [HttpGet("resumen-iva")]
+        [Authorize(Roles = Roles.Propietario)]
+        public async Task<ActionResult> ObtenerResumenIva(
+            [FromQuery] DateTime? desde,
+            [FromQuery] DateTime? hasta)
+        {
+            var negocioId = ObtenerNegocioId();
+            var query = _contexto.Facturas.Where(f => f.NegocioId == negocioId && f.Activo);
+
+            if (desde.HasValue) query = query.Where(f => f.Fecha >= desde);
+            if (hasta.HasValue) query = query.Where(f => f.Fecha <= hasta);
+
+            var resumen = await query
+                .GroupBy(f => f.PorcentajeIva)
+                .Select(g => new
+                {
+                    PorcentajeIva = g.Key,
+                    BaseImponibleTotal = g.Sum(f => f.BaseImponible),
+                    CuotaIvaTotal = g.Sum(f => f.CuotaIva),
+                    TotalFacturas = g.Sum(f => f.Total),
+                    NumeroFacturas = g.Count()
+                })
+                .OrderBy(r => r.PorcentajeIva)
+                .ToListAsync();
+
+            return Ok(resumen);
+        }
+
+        [ApiExplorerSettings(IgnoreApi = true)]
+        [HttpPost("{id}/documento")]
+        [Authorize(Roles = $"{Roles.Propietario},{Roles.Encargado}")]
+        public async Task<ActionResult> SubirDocumento(int id, [FromForm] IFormFile archivo)
+        {
+            var negocioId = ObtenerNegocioId();
+            var factura = await _contexto.Facturas
+                .FirstOrDefaultAsync(f => f.Id == id && f.NegocioId == negocioId);
+
+            if (factura == null)
+                return NotFound(new { mensaje = "Factura no encontrada." });
+
+            if (archivo == null || archivo.Length == 0)
+                return BadRequest(new { mensaje = "No se ha enviado ningún archivo." });
+
+            var extensionesPermitidas = new[] { ".pdf", ".jpg", ".jpeg", ".png" };
+            var extension = Path.GetExtension(archivo.FileName).ToLower();
+
+            if (!extensionesPermitidas.Contains(extension))
+                return BadRequest(new { mensaje = "Solo se permiten archivos PDF, JPG o PNG." });
+
+            if (archivo.Length > 10 * 1024 * 1024)
+                return BadRequest(new { mensaje = "El archivo no puede superar los 10MB." });
+
+            var carpeta = Path.Combine(Directory.GetCurrentDirectory(), "Uploads", "Facturas");
+            if (!Directory.Exists(carpeta))
+                Directory.CreateDirectory(carpeta);
+
+            var nombreArchivo = $"factura_{id}_{DateTime.UtcNow:yyyyMMddHHmmss}{extension}";
+            var rutaCompleta = Path.Combine(carpeta, nombreArchivo);
+
+            using (var stream = new FileStream(rutaCompleta, FileMode.Create))
+            {
+                await archivo.CopyToAsync(stream);
+            }
+
+            factura.DocumentoUrl = $"/uploads/facturas/{nombreArchivo}";
+            await _contexto.SaveChangesAsync();
+
+            return Ok(new
+            {
+                mensaje = "Documento adjuntado correctamente.",
+                documentoUrl = factura.DocumentoUrl
+            });
+        }
+
+        [HttpGet("{id}/documento")]
+        [AllowAnonymous]
+        public async Task<ActionResult> DescargarDocumento(int id)
+        {
+            var factura = await _contexto.Facturas.FindAsync(id);
+
+            if (factura == null)
+                return NotFound(new { mensaje = "Factura no encontrada." });
+
+            if (string.IsNullOrEmpty(factura.DocumentoUrl))
+                return NotFound(new { mensaje = "Esta factura no tiene documento adjunto." });
+
+            var carpeta = Path.Combine(Directory.GetCurrentDirectory(), "Uploads", "Facturas");
+            var nombreArchivo = Path.GetFileName(factura.DocumentoUrl);
+            var rutaCompleta = Path.Combine(carpeta, nombreArchivo);
+
+            if (!System.IO.File.Exists(rutaCompleta))
+                return NotFound(new { mensaje = "El archivo no se encontró en el servidor." });
+
+            var extension = Path.GetExtension(nombreArchivo).ToLower();
+            var contentType = extension switch
+            {
+                ".pdf" => "application/pdf",
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".png" => "image/png",
+                _ => "application/octet-stream"
+            };
+
+            var bytes = await System.IO.File.ReadAllBytesAsync(rutaCompleta);
+            return File(bytes, contentType, nombreArchivo);
+        }
+    }
+}
